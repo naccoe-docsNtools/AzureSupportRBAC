@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-  Interactive CSP support-only ForeignGroup RBAC assignment.
+  Interactive CSP support ForeignGroup RBAC assignment.
 .DESCRIPTION
   Signs in, discovers accessible tenants, lets the operator select a customer tenant,
   enumerates enabled subscriptions in that tenant, and selects all or some.
-  Adds ONLY Support Request Contributor to the specified foreign support group.
+  Adds Reader and Support Request Contributor to the specified foreign support group.
   Requires authorized role-assignment access.
 .EXAMPLE
   ./CSP-Support-RBAC.ps1 -DryRun
@@ -18,7 +18,7 @@ param(
  [string]$ReportPath
 )
 $ErrorActionPreference='Stop'
-$RoleName='Support Request Contributor'
+$RoleNames=@('Reader','Support Request Contributor')
 function Select-Items([object[]]$Items,[string]$Title,[scriptblock]$Label) {
  if ($Items.Count -eq 0) { throw "No $Title available." }
  Write-Host "`n$Title" -ForegroundColor Cyan
@@ -55,7 +55,7 @@ $subs=@(Get-AzSubscription -TenantId $tenantId -ErrorAction Stop |
 if($subs.Count -eq 0){throw 'No enabled subscriptions available to this identity in the selected tenant.'}
 $selected=@(Select-Items $subs 'Enabled subscriptions' {param($s) "$($s.Name) [$($s.Id)]"})
 if($selected.Count -eq 0){Write-Host 'Cancelled.';return}
-Write-Host "`nTenant: $tenantId`nForeign group: $ForeignGroupId`nRole: $RoleName ONLY`nSelected subscriptions:"
+Write-Host "`nTenant: $tenantId`nForeign group: $ForeignGroupId`nRoles: $($RoleNames -join ', ')`nSelected subscriptions:"
 $selected | ForEach-Object {Write-Host "  $($_.Name) [$($_.Id)]"}
 Write-Warning 'Verify this is the intended customer.'
 if((Read-Host 'Type APPLY to confirm this tenant, foreign group and selection') -cne 'APPLY'){
@@ -63,27 +63,30 @@ if((Read-Host 'Type APPLY to confirm this tenant, foreign group and selection') 
 }
 $results=[System.Collections.Generic.List[object]]::new()
 foreach($sub in $selected){
- $scope="/subscriptions/$($sub.Id)"; $status='FAILED';$detail=''
- try{
-  Set-AzContext -TenantId $tenantId -SubscriptionId $sub.Id -ErrorAction Stop | Out-Null
-  $existing=@(Get-AzRoleAssignment -Scope $scope -ErrorAction Stop | Where-Object {
-   $_.Scope -eq $scope -and $_.ObjectId -eq $ForeignGroupId -and $_.RoleDefinitionName -eq $RoleName
-  })
-  if($existing.Count){$status='EXISTS';$detail='Assignment already exists.'}
-  elseif($DryRun -or $WhatIfPreference){$status='DRY RUN';$detail='Would create support role assignment.'}
-  elseif($PSCmdlet.ShouldProcess("$scope / $ForeignGroupId", "Assign $RoleName")){
-   New-AzRoleAssignment -ObjectId $ForeignGroupId -ObjectType 'ForeignGroup' `
-    -RoleDefinitionName $RoleName -Scope $scope -ErrorAction Stop | Out-Null
-   $status='CREATED';$detail='Submitted; validate effective delegated access.'
-  }else{$status='SKIPPED';$detail='Confirmation declined.'}
- }catch{
-  $detail=$_.Exception.Message
-  if($detail -match 'RoleAssignmentExists'){$status='EXISTS';$detail='Azure reports existing assignment.'}
+ $scope="/subscriptions/$($sub.Id)"
+ foreach($RoleName in $RoleNames){
+  $status='FAILED';$detail=''
+  try{
+   Set-AzContext -TenantId $tenantId -SubscriptionId $sub.Id -ErrorAction Stop | Out-Null
+   $existing=@(Get-AzRoleAssignment -Scope $scope -ErrorAction Stop | Where-Object {
+    $_.Scope -eq $scope -and $_.ObjectId -eq $ForeignGroupId -and $_.RoleDefinitionName -eq $RoleName
+   })
+   if($existing.Count){$status='EXISTS';$detail='Assignment already exists.'}
+   elseif($DryRun -or $WhatIfPreference){$status='DRY RUN';$detail="Would create $RoleName role assignment."}
+   elseif($PSCmdlet.ShouldProcess("$scope / $ForeignGroupId", "Assign $RoleName")){
+    New-AzRoleAssignment -ObjectId $ForeignGroupId -ObjectType 'ForeignGroup' `
+     -RoleDefinitionName $RoleName -Scope $scope -ErrorAction Stop | Out-Null
+    $status='CREATED';$detail='Submitted; validate effective delegated access.'
+   }else{$status='SKIPPED';$detail='Confirmation declined.'}
+  }catch{
+   $detail=$_.Exception.Message
+   if($detail -match 'RoleAssignmentExists'){$status='EXISTS';$detail='Azure reports existing assignment.'}
+  }
+  $results.Add([pscustomobject]@{TimestampUtc=[datetime]::UtcNow.ToString('o');TenantId=$tenantId;
+   Subscription=$sub.Name;SubscriptionId=$sub.Id;PrincipalId=$ForeignGroupId;
+   PrincipalType='ForeignGroup';Role=$RoleName;Status=$status;Detail=$detail})
+  Write-Host "[$status] $($sub.Name) / ${RoleName}: $detail"
  }
- $results.Add([pscustomobject]@{TimestampUtc=[datetime]::UtcNow.ToString('o');TenantId=$tenantId;
-  Subscription=$sub.Name;SubscriptionId=$sub.Id;PrincipalId=$ForeignGroupId;
-  PrincipalType='ForeignGroup';Role=$RoleName;Status=$status;Detail=$detail})
- Write-Host "[$status] $($sub.Name): $detail"
 }
 if(-not $ReportPath){$ReportPath=Join-Path (Get-Location).Path ("CSP-Support-RBAC-{0}.csv" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))}
 $results | Export-Csv -Path $ReportPath -NoTypeInformation -Encoding utf8
